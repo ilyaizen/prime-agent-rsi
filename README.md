@@ -35,6 +35,29 @@ python3 rsi.py eval --split dev --state gens/gen-0/harness_state.json --repeats 
 
 `run` writes `runs/rsi-<stamp>/` with `history.json`, `summary.json`, `report.md`, `diff-gen-*.patch`, per-generation `gens/gen-g/harness_state.json`, meta workspaces `meta-g/` and evaluation sandboxes. `--max-cost-usd` (default 5.0) stops before starting a new generation or holdout evaluation once the cumulative computed provider cost reaches the cap and records status `budget-cap`.
 
+## Optional candidate review
+
+```bash
+# RSI: opting into review also authorizes the paid Nous reviser.
+python3 rsi.py run --review --review-rounds 3 --workers 4 --max-cost-usd 5.0
+
+# Standalone: Goldfish for both review and revision (free default).
+python3 prime_review.py --candidate path/to/harness_state.json --brief brief.txt
+
+# Standalone: opt into the paid Elephant reviser and use explicit new output paths.
+python3 prime_review.py --candidate path/to/harness_state.json --brief brief.txt \
+  --model elephant --allow-nonfree --approved-output /existing/output/review-123.json \
+  --ledger /existing/output/review-123.jsonl --output-metrics /existing/output/review-123.metrics.json
+```
+
+RSI uses Goldfish (`openrouter:nvidia/nemotron-3-ultra-550b-a55b:free`) first. On a valid rejection, Nous DeepSeek `deepseek/deepseek-v4.1-flash-1214` can revise, then a fresh Goldfish attempt reviews the revision. On infrastructure failure, each step gets two primary retries and at most one NVIDIA `nvidia/nemotron-3.5-super-vl-120b-a12b` fallback. Invalid model JSON is never accepted and is not itself a reason to switch providers. The last round is review-only. RSI caps eval workers at four while review is enabled and does not change the dev acceptance gate. An approved revision is validated and compared to the incumbent again before dev. Without `--review`, no review runs and the worker setting is unchanged.
+
+Review requires Linux Bubblewrap with user and PID namespaces and the installed `~/.local/bin/hermes-prime`. Each attempt gets a disposable home, session data and workspace; only the brief and candidate are supplied, not the repo, transcript files or holdout. For OpenRouter use Prime Agent's auth file or `OPENROUTER_API_KEY`. Nous requires the existing Hermes proxy listening on loopback port 8645 and its `proxy_token`; NVIDIA fallback requires `NVIDIA_API_KEY` in the invocation environment and the launcher also needs that proxy/token. Live review shares the host network for these routes. The installed launcher sets its own reasoning options. RSI caps review attempts at `min(--timeout, 300)` seconds; standalone defaults to 600 seconds and supports `--max-retries`, `--attempt-timeout`, and `--no-nvidia-fallback`.
+
+With review enabled, RSI uses a unique `runs/rsi-<stamp>-<suffix>/` directory. Each review writes `review-gen-N-*/attempts.jsonl` and `summary.json` in that run; it writes `approved.json` only on approval. Standalone defaults to a new `approved/review-*/` directory and emits attempt JSONL on stdout; exit status is 0 for approved, 1 for final rejection, and 2 for error. Supplied output files must not already exist. Attempt metrics use the matched run's `sessions/*.jsonl`: assistant usage is counted once per `responseId`, with separate input, output, cache read/write, and wall-clock output tokens/sec. A missing cost is unknown (`null`); the subtotal of reported amounts still counts towards the RSI budget, including failed attempts. The cap is checked before starting each next attempt or phase, not an in-flight spend guarantee. Optional real RSI routing records use the installed `route_ledger.py add` for a synced provider/model match and carry only route/role/outcome metadata, never findings, prompts, or state. Standalone and offline fake-launcher tests do not write the shared ledger.
+
+Run offline checks with `python3 -m unittest discover -v` and `python3 selftest.py`. The CLI tests use a network-disabled fake launcher and temporary outputs; RSI CLI tests replace only the editor/evaluation API calls with local fixtures.
+
 ## Results: `runs/rsi-20261230-090933`
 
 Completed 2026-12-30 with `python3 rsi.py run --generations 3 --workers 4 --repeats 2 --max-cost-usd 5.0`, model `deepseek/deepseek-v4.1-flash-1214`, budget cap not hit. Costs are computed at Nous list prices, not a bill. Each row is two fresh passes; tokens are prompt + completion including cached prompt tokens.

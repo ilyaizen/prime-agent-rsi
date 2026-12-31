@@ -21,7 +21,7 @@ Standard library only.
 Usage:
   python3 rsi.py run --generations 3 --workers 4 --repeats 2 \
       [--state gens/gen-0/harness_state.json] [--model MODEL] [--out runs] \
-      [--no-temp-proxy] [--max-cost-usd 5.0]
+      [--no-temp-proxy] [--max-cost-usd 5.0] [--review] [--review-rounds 3]
   python3 rsi.py eval --split dev|holdout --state PATH --repeats 2 --workers 4 \
       [--out runs/eval-<tag>] [--tag NAME] [--no-temp-proxy]
 """
@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -335,12 +337,101 @@ def _write_history(root: Path, history: list) -> None:
 
 
 # --------------------------------------------------------------------------
+# optional candidate review
+
+def _review_brief(inc_state: dict, cur_dev: dict, diff: str) -> str:
+    counts = ", ".join(f"{kind}={len(inc_state['entries'].get(kind, {}))}"
+                       for kind in harness_state.KINDS)
+    fields = ", ".join(harness_state.REQUIRED_ENTRY_FIELDS)
+    return f"""\
+Goal: reduce median total dev tokens (prompt + completion) without lowering the dev pass rate.
+Use general shell-agent workflow advice: combine inspection, edits, and verification where useful;
+keep tool output short; clean up scratch files when required; avoid redundant checks. Each turn
+resends the digest, which shows at most three entries per kind and truncates content at 140
+characters. Keep entries short and lead with the actionable instruction.
+
+Incumbent: schema {inc_state['schema']}; entry counts: {counts}.
+Incumbent dev mean pass rate: {cur_dev['score']:.1%}; median total tokens: {cur_dev['tokens']}.
+
+Validation rules:
+- Edit only the candidate harness_state.json. Keep schema {harness_state.SCHEMA} and the exact
+  entry format. Allowed kinds are prompt, memory, skill, and subagent; leave factory empty.
+- Each entry needs {fields}; scope is optional.
+- Content limits: <= {harness_state.MAX_ENTRY_WORDS} words per entry,
+  <= {harness_state.MAX_TOTAL_WORDS} words total, <= {harness_state.MAX_ENTRIES_PER_KIND} entries
+  per kind, and <= {harness_state.MAX_ENTRIES_TOTAL} entries total.
+- No edits to the base system prompt, tasks, checkers, or code. No hardcoded task answers.
+- Work only from the supplied state and diff. Do not call tools or access holdout data.
+
+Initial candidate diff vs. incumbent (context only; judge the current state on later rounds):
+{diff}"""
+
+
+def _run_candidate_review(cand_path: Path, brief: str, root: Path, *, generation: int,
+                          rounds: int, timeout_s: int, token: str, incumbent_fp: str,
+                          budget_usd: float) -> tuple[dict | None, str, str, dict]:
+    """Use the same bounded engine as the CLI, but never look outside this review's output."""
+    import prime_review
+
+    review_dir = Path(tempfile.mkdtemp(prefix=f"review-gen-{generation}-", dir=root))
+    approved = review_dir / "approved.json"
+    ledger = review_dir / "attempts.jsonl"
+    snapshot = {"directory": str(review_dir), "total_cost_usd": None,
+                "known_cost_usd": 0.0, "total_tokens": 0}
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="rsi-review-",
+                                         suffix=".txt") as brief_file:
+            brief_file.write(prime_eval.redact(brief, token))
+            brief_file.flush()
+            result = prime_review.run_review(
+                cand_path, Path(brief_file.name), approved_output=approved, ledger_path=ledger,
+                max_rounds=rounds, attempt_timeout=min(timeout_s, 300), model_tier="elephant",
+                allow_nonfree=True, budget_usd=budget_usd, global_ledger=True, secret=token)
+        metrics = result.summary()
+        snapshot.update({k: metrics[k] for k in ("total_cost_usd", "known_cost_usd", "total_tokens")})
+        (review_dir / "summary.json").write_text(json.dumps(metrics, indent=1) + "\n", encoding="utf-8")
+        if not result.approved:
+            return None, result.status, result.error, snapshot
+        if result.approved_path != str(approved) or not approved.is_file() or approved.is_symlink():
+            return None, "review-error", "review did not produce its explicit approval file", snapshot
+        data = approved.read_bytes()
+        state = prime_review.parse_state(data.decode("utf-8"))
+        if token and token in json.dumps(state, ensure_ascii=False):
+            approved.unlink()
+            return None, "review-error", "approved state contained a credential", snapshot
+        if harness_state.state_fingerprint(state) == incumbent_fp:
+            return None, "rejected-noop", "approved state fingerprint equals incumbent", snapshot
+        with tempfile.TemporaryDirectory(dir=cand_path.parent) as tmp:
+            staged = Path(tmp) / cand_path.name
+            staged.write_bytes(data)
+            staged.replace(cand_path)
+        return state, "review-approved", "", snapshot
+    except (OSError, ValueError, RecursionError):
+        # If final output failed after attempts ran, recover the recorded charges.
+        try:
+            rows = [prime_review.strict_json(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+            snapshot["known_cost_usd"] = sum(a["known_cost_usd"] for a in rows)
+            snapshot["total_tokens"] = sum(a["tokens_total"] for a in rows)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None, "review-error", "review setup, ledger, or approved state invalid", snapshot
+
+
+# --------------------------------------------------------------------------
 # the loop
 
 def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | None = None,
         out: str | Path | None = None, state_path: str | Path | None = None,
         temp_proxy: bool = True, max_cost_usd: float = DEFAULT_MAX_COST_USD,
-        timeout_s: int = prime_eval.DEFAULT_TIMEOUT_S) -> dict:
+        timeout_s: int = prime_eval.DEFAULT_TIMEOUT_S, *, review: bool = False,
+        review_rounds: int = 3) -> dict:
+    if review:
+        import prime_review
+
+        prime_review.validate_limits(review_rounds, prime_review.DEFAULT_MAX_RETRIES, min(timeout_s, 300))
+        if not math.isfinite(max_cost_usd) or max_cost_usd < 0:
+            raise ValueError("--max-cost-usd must be finite and nonnegative with --review")
+        workers = min(max(1, workers), 4)
     auth = prime_eval.read_nous_auth()
     token = auth["access_token"]
     base_url = auth["base_url"]
@@ -362,7 +453,11 @@ def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | N
 
     out = Path(out) if out else DEFAULT_OUT
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    root = out / f"rsi-{stamp}"
+    if review:
+        out.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix=f"rsi-{stamp}-", dir=out))
+    else:
+        root = out / f"rsi-{stamp}"
     gens = root / "gens"
     (gens / "gen-0").mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_state, gens / "gen-0" / "harness_state.json")
@@ -370,6 +465,9 @@ def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | N
     spent = {"usd": 0.0, "all_priced": True}
     totals = {"meta_cost_usd": 0.0, "meta_tokens": 0, "dev_cost_usd": 0.0, "dev_tokens": 0,
               "holdout_cost_usd": 0.0, "holdout_tokens": 0}
+    review_known = 0.0
+    review_tokens = 0
+    review_all_priced = True
 
     def charge(cost: float | None) -> None:
         if cost is None:
@@ -469,17 +567,53 @@ def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | N
             inc_state, cand_state,
             fromfile=f"gen-{best['gen']}/harness_state.json",
             tofile=f"gen-{g}/harness_state.json")
+        review_snap = None
+        if review and spent["usd"] < max_cost_usd:
+            reviewed, status, reason, review_snap = _run_candidate_review(
+                cand_path, _review_brief(inc_state, cur_dev, diff), root, generation=g,
+                rounds=review_rounds, timeout_s=timeout_s, token=token, incumbent_fp=inc_fp,
+                budget_usd=max_cost_usd - spent["usd"])
+            known = review_snap["known_cost_usd"]
+            charge(known)
+            if review_snap["total_cost_usd"] is None:
+                charge(None)
+                review_all_priced = False
+            review_known += known
+            review_tokens += review_snap["total_tokens"]
+            review_snap["status"] = status
+            # Compare within the review loop too: representing the remaining budget
+            # and adding the charges back can round in opposite directions.
+            if status == "budget-cap":
+                budget_hit = True
+            if reviewed is None:
+                print(f"  {status}: gen {g}: {reason}", flush=True)
+                history.append({
+                    "generation": g, "status": status, "id": f"gen-{g}",
+                    "meta": meta_snap, "dev": None, "holdout": None, "reason": reason,
+                    "review": review_snap, "tokens_before": cur_tokens, "tokens_after": None,
+                })
+                _write_history(root, history)
+                if budget_hit:
+                    break
+                continue
+            print(f"review-approved: gen {g}", flush=True)
+            diff = harness_state.diff_state_text(
+                inc_state, reviewed,
+                fromfile=f"gen-{best['gen']}/harness_state.json",
+                tofile=f"gen-{g}/harness_state.json")
         (root / f"diff-gen-{g}.patch").write_text(diff, encoding="utf-8")
 
         if spent["usd"] >= max_cost_usd:
             budget_hit = True
+            phase = "review" if review and review_snap is None else "dev evaluation"
             reason = (f"cumulative provider cost ${spent['usd']:.4f} >= cap ${max_cost_usd:.2f} "
-                      "before dev evaluation")
+                      f"before {phase}")
             print(f"  candidate not evaluated: budget cap ({reason})", flush=True)
             history.append({
                 "generation": g, "status": "budget-cap", "id": f"gen-{g}",
                 "meta": meta_snap, "dev": None, "holdout": None, "reason": reason,
                 "tokens_before": cur_tokens, "tokens_after": None,
+                **({"review": review_snap} if review_snap else {}),
             })
             _write_history(root, history)
             break
@@ -501,6 +635,7 @@ def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | N
             "generation": g, "status": status, "id": f"gen-{g}", "meta": meta_snap,
             "dev": _dev_snapshot(cand_dev), "holdout": None, "reason": None,
             "tokens_before": cur_tokens, "tokens_after": cand_dev["tokens"],
+            **({"review": review_snap} if review_snap else {}),
         })
         if accept:
             best = {"gen": g, "dev": cand_dev}
@@ -509,7 +644,7 @@ def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | N
     holdout_status = "evaluated"
     hold_best = None
     hold_base = None
-    if spent["usd"] >= max_cost_usd:
+    if spent["usd"] >= max_cost_usd or budget_hit:
         holdout_status = "budget-cap"
         budget_hit = True
         print(f"== holdout not started: budget cap (${spent['usd']:.4f} >= ${max_cost_usd:.2f}) ==",
@@ -548,12 +683,16 @@ def run(generations: int = 3, workers: int = 4, repeats: int = 2, model: str | N
         "dev_eval_tokens": totals["dev_tokens"],
         "holdout_eval_cost_usd": round(totals["holdout_cost_usd"], 6),
         "holdout_eval_tokens": totals["holdout_tokens"],
-        "total_cost_usd": round(totals["meta_cost_usd"] + totals["dev_cost_usd"]
-                                + totals["holdout_cost_usd"], 6),
-        "total_tokens": totals["meta_tokens"] + totals["dev_tokens"] + totals["holdout_tokens"],
+        "total_cost_usd": round(spent["usd"], 6) if review else round(totals["meta_cost_usd"]
+                                + totals["dev_cost_usd"] + totals["holdout_cost_usd"], 6),
+        "total_tokens": totals["meta_tokens"] + totals["dev_tokens"] + totals["holdout_tokens"] + review_tokens,
         "all_priced": spent["all_priced"],
-        "note": "computed from Nous provider list prices, not a bill",
+        "note": ("known costs only: Nous list prices for editor/eval, session-reported for review"
+                 if review else "computed from Nous provider list prices, not a bill"),
     }
+    if review:
+        cost_totals.update(review_cost_usd=round(review_known, 6) if review_all_priced else None,
+                           review_known_cost_usd=round(review_known, 6), review_tokens=review_tokens)
     summary = {
         "root": str(root),
         "model": effective_model,
@@ -698,9 +837,16 @@ def _write_report(root: Path, s: dict) -> None:
             f"{', '.join(m.get('stop_reasons') or []) or '-'} | {m.get('error') or '-'} |")
 
     ct = s.get("cost_totals") or {}
+    review_rows = []
+    if "review_tokens" in ct:
+        cost = _cost_cell({"cost_usd": ct["review_cost_usd"]})
+        if ct["review_cost_usd"] is None:
+            cost = f"unknown (${ct['review_known_cost_usd']:.6f} reported)"
+        review_rows.append(f"| candidate review | {ct['review_tokens']:,} | {cost} |")
     lines += [
         "",
-        "## Cost totals (Nous list prices, not a bill)",
+        ("## Cost totals (known charges, not a bill)" if "review_tokens" in ct
+         else "## Cost totals (Nous list prices, not a bill)"),
         "",
         "| Item | Tokens | Cost |",
         "| --- | ---: | ---: |",
@@ -710,6 +856,7 @@ def _write_report(root: Path, s: dict) -> None:
         f"${float(ct.get('dev_eval_cost_usd') or 0.0):.6f} |",
         f"| holdout evaluations | {int(ct.get('holdout_eval_tokens') or 0):,} | "
         f"${float(ct.get('holdout_eval_cost_usd') or 0.0):.6f} |",
+        *review_rows,
         f"| total | {int(ct.get('total_tokens') or 0):,} | "
         f"${float(ct.get('total_cost_usd') or 0.0):.6f} |",
         "",
@@ -758,6 +905,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="stop before starting new work once cumulative computed cost reaches this cap")
     r.add_argument("--timeout", type=int, default=prime_eval.DEFAULT_TIMEOUT_S,
                    help="per-session timeout seconds")
+    r.add_argument("--review", action="store_true", default=False,
+                   help="use Goldfish review and paid Nous revision before dev; cap workers at four")
+    r.add_argument("--review-rounds", type=int, default=3,
+                   help="maximum review/revise rounds (default: %(default)s)")
 
     e = sub.add_parser("eval", help="evaluate one harness state on dev or holdout")
     e.add_argument("--split", choices=["dev", "holdout"], required=True)
@@ -778,7 +929,7 @@ def main(argv: list[str] | None = None) -> int:
             run(generations=a.generations, workers=a.workers, repeats=a.repeats,
                 model=a.model, out=a.out, state_path=a.state,
                 temp_proxy=not a.no_temp_proxy, max_cost_usd=a.max_cost_usd,
-                timeout_s=a.timeout)
+                timeout_s=a.timeout, review=a.review, review_rounds=a.review_rounds)
         except (ValueError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
