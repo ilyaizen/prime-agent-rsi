@@ -65,6 +65,12 @@ DEFAULT_TIMEOUT_S = 600
 USR_MERGE_LINKS = ("/bin", "/lib", "/lib64", "/sbin")
 BWRAP = shutil.which("bwrap") or ("/usr/sbin/bwrap" if os.path.exists("/usr/sbin/bwrap") else None)
 
+# Freehand-style variant: short system prompt, no skills except compact.
+SLIM_PROMPT = ("You are a coding agent. Your one tool is a persistent Python REPL; use it for files "
+               "and shell commands. Do the task in the working directory, then reply briefly.")
+SLIM_ARGS = ["--system-prompt", SLIM_PROMPT, "--no-skills",
+             "--skill", str(PRIME_SHARE / "skills" / "compact")]
+
 
 # --------------------------------------------------------------------------
 # auth, pricing, cost
@@ -436,7 +442,7 @@ def write_agent_dir(agent_dir: str | Path, state: dict, base_url: str, model: st
 
 
 def build_bwrap_argv(task_dir: Path, home_dir: Path, prompt: str, token: str,
-                     model: str = MODEL) -> list[str]:
+                     model: str = MODEL, extra_args: list[str] | None = None) -> list[str]:
     """bwrap argv mirroring the verified probe Q2 template."""
     bwrap = BWRAP or "bwrap"
     home = str(Path.home())
@@ -474,16 +480,16 @@ def build_bwrap_argv(task_dir: Path, home_dir: Path, prompt: str, token: str,
         "--setenv", "PRIME_AGENT_CODING_AGENT_DIR", "/work/home/.prime/agent",
         "--setenv", "PRIME_AGENT_KERNEL_VENV", str(KERNEL_VENV),
         str(PRIME_BIN), "--cwd", "/work/task",
-        "--provider", PROVIDER, "--model", model, "-p", prompt,
+        "--provider", PROVIDER, "--model", model, *(extra_args or []), "-p", prompt,
     ]
     return argv
 
 
 def _none_mode_cmd(task_dir: Path, agent_dir: Path, home_dir: Path, prompt: str, token: str,
-                   model: str = MODEL) -> tuple[list[str], dict]:
+                   model: str = MODEL, extra_args: list[str] | None = None) -> tuple[list[str], dict]:
     """Plain host subprocess for trusted debugging only (no isolation)."""
     argv = [str(PRIME_BIN), "--cwd", str(task_dir), "--provider", PROVIDER,
-            "--model", model, "-p", prompt]
+            "--model", model, *(extra_args or []), "-p", prompt]
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(home_dir),
@@ -605,7 +611,7 @@ def _as_text(v) -> str:
 def run_one(task, state: dict, model: str, root: str | Path, *,
             sandbox: str = "bwrap", temp_proxy_url: str | None = None,
             base_url: str = DEFAULT_BASE_URL, timeout_s: int = DEFAULT_TIMEOUT_S,
-            token: str = "", prices: dict | None = None) -> dict:
+            token: str = "", prices: dict | None = None, slim: bool = False) -> dict:
     root = Path(root)
     sb = root / task.id
     if sb.exists():
@@ -620,12 +626,13 @@ def run_one(task, state: dict, model: str, root: str | Path, *,
     effective_base = temp_proxy_url or base_url
     write_agent_dir(agent_dir, state, effective_base, model)
 
+    extra_args = SLIM_ARGS if slim else None
     if sandbox == "bwrap":
-        argv = build_bwrap_argv(task_dir, home_dir, task.prompt, token, model)
+        argv = build_bwrap_argv(task_dir, home_dir, task.prompt, token, model, extra_args)
         env = None
         cwd = None
     elif sandbox == "none":
-        argv, env = _none_mode_cmd(task_dir, agent_dir, home_dir, task.prompt, token, model)
+        argv, env = _none_mode_cmd(task_dir, agent_dir, home_dir, task.prompt, token, model, extra_args)
         cwd = str(task_dir)
     else:
         raise ValueError(f"unknown sandbox mode: {sandbox!r}")
@@ -718,7 +725,7 @@ def _suite(split: str, only: list[str] | None) -> list:
 def evaluate(state_path: str | Path, split: str, root: str | Path, workers: int = 4,
              model: str | None = None, sandbox: str = "bwrap", temp_proxy: bool = True,
              timeout_s: int = DEFAULT_TIMEOUT_S, meter_out: bool = False,
-             only: list[str] | None = None) -> dict:
+             only: list[str] | None = None, slim: bool = False) -> dict:
     """Run the split once: one fresh sandbox per task under root/<task_id>/."""
     state_path = Path(state_path)
     state = harness_state.load_state(state_path)
@@ -745,7 +752,7 @@ def evaluate(state_path: str | Path, split: str, root: str | Path, workers: int 
     try:
         def job(task) -> dict:
             res = run_one(task, state, model, root, sandbox=sandbox, temp_proxy_url=proxy_url,
-                          base_url=base_url, timeout_s=timeout_s, token=token, prices=prices)
+                          base_url=base_url, timeout_s=timeout_s, token=token, prices=prices, slim=slim)
             if meter_out:
                 mark = "PASS" if res["passed"] else "FAIL"
                 extra = f" err={res['error']}" if res["error"] else ""
@@ -766,6 +773,7 @@ def evaluate(state_path: str | Path, split: str, root: str | Path, workers: int 
     priced = all(c is not None for c in costs)
     return {
         "split": split,
+        "slim": slim,
         "state_path": str(state_path),
         "state_fingerprint": fp,
         "model": model,
@@ -789,13 +797,14 @@ def evaluate(state_path: str | Path, split: str, root: str | Path, workers: int 
 def evaluate_repeated(state_path: str | Path, split: str, root: str | Path, repeats: int = 2,
                       workers: int = 4, model: str | None = None, sandbox: str = "bwrap",
                       temp_proxy: bool = True, timeout_s: int = DEFAULT_TIMEOUT_S,
-                      meter_out: bool = False, only: list[str] | None = None) -> dict:
+                      meter_out: bool = False, only: list[str] | None = None,
+                      slim: bool = False) -> dict:
     """Run the split R times in separate pass-<r>/ sandboxes and aggregate."""
     root = Path(root)
     passes = [
         evaluate(state_path, split, root / f"pass-{r}", workers=workers, model=model,
                  sandbox=sandbox, temp_proxy=temp_proxy, timeout_s=timeout_s,
-                 meter_out=meter_out, only=only)
+                 meter_out=meter_out, only=only, slim=slim)
         for r in range(max(1, repeats))
     ]
     scores = [p["score"] for p in passes]
@@ -832,6 +841,7 @@ def evaluate_repeated(state_path: str | Path, split: str, root: str | Path, repe
                        for k in ("requests", "injected", "had_temperature", "upstream_errors")}
     return {
         "split": split,
+        "slim": slim,
         "state_path": passes[0]["state_path"],
         "state_fingerprint": passes[0]["state_fingerprint"],
         "model": passes[0]["model"],
@@ -885,6 +895,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="point models.json straight at the provider (no temperature=0 injection)")
     e.add_argument("--meter", action="store_true", help="print one line per finished task")
     e.add_argument("--model", default=None)
+    e.add_argument("--slim", action="store_true",
+                   help="short system prompt and only the compact skill")
     e.add_argument("--sandbox", choices=["bwrap", "none"], default="bwrap",
                    help="bwrap (default); none is for trusted debugging only, no isolation")
     e.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="per-task timeout seconds")
@@ -896,7 +908,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = evaluate_repeated(
             a.state, a.split, a.out, repeats=a.repeats, workers=a.workers, model=a.model,
             sandbox=a.sandbox, temp_proxy=not a.no_temp_proxy, timeout_s=a.timeout,
-            meter_out=a.meter, only=only,
+            meter_out=a.meter, only=only, slim=a.slim,
         )
     except (ValueError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
